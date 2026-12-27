@@ -78,6 +78,8 @@ $realtime = Realtime::fromEnvironment( [
 ] );
 ```
 
+When the setting changes, `$realtime->user( $user )->refresh()`: their open pages follow at once ([a user](sending.md#a-user)).
+
 ## Ready-made: who is online
 
 Optional, as every ready-made part: the presence room above is all a list needs, drawn your way ([your own interface](https://docs.wordplus.cloud/apps/interface/#who-is-in-a-room)). This is the ready-made one.

@@ -57,7 +57,7 @@ $realtime->batch( [
 ] );
 ```
 
-Up to 100 events a call.
+Any number, in as few requests as WordPlus Cloud takes, 100 to a request, not one an event. An event it would refuse throws before anything is sent.
 
 ## Asking about a room
 
@@ -67,18 +67,24 @@ $realtime->in( 'shop' )->members();                       // of a presence room,
 $realtime->in( 'chat:34:42' )->history( [ 'limit' => 50 ] );
 $realtime->in( 'chat:34:42' )->forget( $id );             // one kept event, forget() for all
 $realtime->in( 'chat:34:42' )->kick( 43 );                // out now, and back only if your rule lets them in again
+$realtime->histories( [ 'chat:34:42' => [ 'after' => $id ], 'shop' => [ 'limit' => 20 ] ] );   // many rooms in one request
 ```
 
-`kick()` also moves a sealed room key on, so what is sent after it is not theirs to read, when your server keeps the key generations ([encryption](encryption.md#when-someone-loses-access)).
+`kick()` also moves a sealed room key on, so what is sent after it is not theirs to read, when your server keeps the key generations ([encryption](encryption.md#when-someone-loses-access)). `histories()` reads many rooms at once, each after its own event id, 100 rooms to a request, for a server that reads its rooms every minute.
 
 ## A user
 
 ```php
 $realtime->user( 42 )->disconnect();                                         // out of everything at once
 $replies = $realtime->user( 42 )->ask( 'cart', [ 'why' => 'checkout' ] );     // their pages reply with rt.answer( 'cart', fn )
+$realtime->user( 42 )->refresh();                                            // their entry and hidden state, told now
 ```
 
-`disconnect()` takes the user out of every room, call and live stream on every connection, when you sign them out or block them. Their pages ask your routes again, so your rules decide whether they come back. The rooms in use, what your app uses, the log of your webhook, and group calls and live streams from your server: [sending in depth](https://docs.wordplus.cloud/apps/sending/#a-user), [calls](https://docs.wordplus.cloud/apps/calls/#from-your-server), [live streams](https://docs.wordplus.cloud/apps/streams/#from-your-server).
+`disconnect()` takes the user out of every room, call and live stream on every connection, when you sign them out or block them. Their pages ask your routes again, so your rules decide whether they come back.
+
+`refresh()` tells WordPlus Cloud now what the next identity of the user would carry: their entry in your directory (`profile`) and whether they hide (`hidden`). Without it, an open page keeps the identity it loaded with until its token is renewed, up to 6 hours. Call it when a user renames, changes their picture or turns "Hide my status" on or off: a user who hides is offline at once on every page. It costs one request and sends nothing to other pages. A realtime server from before it answers `http_404`.
+
+The rooms in use, what your app uses, the log of your webhook, and group calls and live streams from your server: [sending in depth](https://docs.wordplus.cloud/apps/sending/#a-user), [calls](https://docs.wordplus.cloud/apps/calls/#from-your-server), [live streams](https://docs.wordplus.cloud/apps/streams/#from-your-server).
 
 ## Webhooks
 
@@ -107,6 +113,7 @@ $realtime->on( 'user.offline', fn ( array $e ) => mark_away( $e['user'] ) );
 
 - **What comes:** the page events a rule names in `webhook`, by their name. `room.occupied` and `room.vacated`. `member.joined` and `member.left`. `user.online` and `user.offline`. `stream.live` and `stream.ended`, a live stream going live and ending, with its name in `stream`. `call.ended`, `group.joined`, `group.left`, `stream.joined` and `stream.left`, what people used, with how long once it is over, to charge them by ([charging for calls and streams](https://docs.wordplus.cloud/use-cases/charging/)). `'*'` gets them all.
 - **Checked and opened:** each request is signed, and checked before your handler sees it. Sealed data comes opened.
+- **Taken once:** a copy of a delivery your server took is refused (`401`, `replayed_signature`). It keeps the deliveries it took for 10 minutes, in a folder of your server by default, or in the store you give as `webhook_deliveries` ([several servers](deploying.md#several-servers)). When that store fails, the delivery is answered `500` (`store_failed`) and comes again later.
 - **At least once:** each event has its id, so a repeat can be dropped. A request that fails is tried again for 24 hours.
 
 ## Use cases

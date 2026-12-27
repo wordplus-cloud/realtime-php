@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.2.0 - 2026-12-27
+
+Every name that worked in 1.1.0 still works.
+
+### Security
+
+- **A webhook delivery is taken once.** A signed delivery was taken again, whole, for as long as its time was within the
+  5 minutes either side, so anyone who caught one could send its events to your handlers again. Each delivery is now known
+  by its signature, kept for 10 minutes, and a copy is answered `401` (`replayed_signature`). WordPlus Cloud signs each try
+  anew, so a delivery tried again after a `500` is taken. The deliveries are kept in a folder of the server by default
+  (`FileDeliveries`), or in the store given as `webhook_deliveries` (a `DeliveryStore`), one every server shares where
+  several of them take the webhook. In Laravel they go in the default cache store, or the one
+  `WORDPLUS_REALTIME_WEBHOOK_DELIVERIES` names (`Laravel\CacheDeliveries`). A store that fails is answered `500`
+  (`store_failed`), so the delivery comes again.
+
+### New
+
+- **Fewer requests.** `batch()` sends its events in as few requests as WordPlus Cloud takes, 100 parts to a request, not
+  one an event, each event still given its own ids, and an event it would refuse throws before anything is sent.
+  `histories( [ $room => [ 'after' => …, 'limit' => … ] ] )` reads the history of many rooms in one request, 100 rooms to
+  a request, and asks a realtime server from before it room by room.
+- **Occupancy.** A room's `occupancy` says when your webhook hears `room.occupied` and `room.vacated`: at once (the
+  default, as before), never (`false`), or a number of seconds, up to 60, the vacated waits for the room to fill again,
+  neither said for a page that comes back within them, as a reload or the next page of your app does. A Laravel channel
+  takes it as its third argument.
+- **`user( $id )->refresh()`** tells WordPlus Cloud now what the next identity of the user would carry, their entry in your
+  directory and whether they hide, so their open pages follow at once rather than when their identity is renewed, up to 6
+  hours later. Call it when a user renames, changes their picture or turns "Hide my status" on or off. A realtime server
+  from before it answers `http_404`.
+- **Browser files.** The browser files are those of `@wordplus/realtime` 1.3.0: calls that hold on a weak or changing
+  connection, with the picture and the microphone back by themselves once it is clear.
+
 ## 1.1.0 - 2026-11-18
 
 Every name that worked in 1.0.2 still works.

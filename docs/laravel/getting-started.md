@@ -159,6 +159,7 @@ Everyone in the room gets `{ status }`, sealed with the room key on the way, and
 | `headers` | `[]` | headers each request of the browser to the routes carries |
 | `token_ttl`, `call_token_ttl` | `null` | how long the tokens of rooms and of calls last, in seconds: 6 hours unless set |
 | `generations` | `WORDPLUS_REALTIME_GENERATIONS` | the cache store for moving keys on |
+| `webhook_deliveries` | `WORDPLUS_REALTIME_WEBHOOK_DELIVERIES` | the cache store where the webhook keeps the deliveries it took, so a copy of one is refused: the default store unless set, files of the server where it is `null` |
 | `seal` | `true` | `false` sends everything plain |
 | `broadcasting` | `wordplus` | the connection whose `routes/channels.php` declares the rooms |
 | `server`, `api` | WordPlus Cloud | `WORDPLUS_REALTIME_SERVER`, `WORDPLUS_REALTIME_API` |

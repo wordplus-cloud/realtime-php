@@ -39,6 +39,10 @@ return [
     // evict (database, redis), or null for none.
     'generations' => env('WORDPLUS_REALTIME_GENERATIONS'),
 
+    // Where the webhook keeps the deliveries it took, for 10 minutes, so a copy of one is refused: a cache store every
+    // server that takes the webhook shares (redis, database), or null for the app's default store.
+    'webhook_deliveries' => env('WORDPLUS_REALTIME_WEBHOOK_DELIVERIES'),
+
     // Seal what goes through the realtime server.
     'seal' => true,
 

@@ -90,6 +90,8 @@ use WordPlus\Realtime\Laravel\RealtimeServiceProvider;
 RealtimeServiceProvider::hiddenUsing( fn ( $id ) => (bool) User::find( $id )?->hide_status );
 ```
 
+When the setting changes, `Realtime::user( $id )->refresh()`: their open pages follow at once ([a user](sending.md#a-user)).
+
 `RealtimeServiceProvider::hasKeysUsing( fn ( $id ) => … )` the same way cuts a user off from the keys, such as a banned one: false gives them no keys and no identity. Everyone has them by default.
 
 ## Ready-made: who is online

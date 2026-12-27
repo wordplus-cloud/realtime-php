@@ -37,6 +37,7 @@ use Illuminate\Support\Facades\Facade;
  * @method static array listStreams()
  * @method static \WordPlus\Realtime\StreamQueries stream(string $name)
  * @method static array batch(array $events)
+ * @method static array histories(array $asks)
  * @method static bool mayJoin(string $room, int|string|null $user)
  * @method static bool mayHave(string $label, int|string|null $user)
  * @method static array|null identity(int|string|null $user)

@@ -14,6 +14,7 @@ The package needs PHP 8.1 or later, with sodium, and curl or the PHP streams. It
 | `hidden` | `fn ( $user ) => true` for a user never shown online |
 | `has_keys` | `fn ( $user ) => false` cuts a user off every key |
 | `generations` | a `GenerationStore`, for `remove()`, `rotateRoom()` and `rotateUser()` |
+| `webhook_deliveries` | a `DeliveryStore`, where the webhook keeps the deliveries it took for 10 minutes, so a copy of one is refused. Files in a folder of this server by default (`FileDeliveries`): give one every server shares where several of them take the webhook ([deliveries](#deliveries)). In Laravel, the app's cache store |
 | `seal` | `false` sends everything plain |
 | `base` | where your routes are, `/api/realtime` by default, for `config()` |
 | `routes` | a route at an address of its own, in place of `{base}/{name}`: `[ 'calls' => '/check-call' ]`. In Laravel, `routes.auth`, `.calls`, `.keys` and `.webhook` in `config/wordplus-realtime.php` |
@@ -43,7 +44,7 @@ They throw `\InvalidArgumentException` for what they cannot sign: a user id call
 
 | Method | |
 |---|---|
-| `room( $pattern, fn ( $user, array $p, $room ) => $answer, $options = [] )` | rooms by pattern (`order:{id}`): who may join, answered `false`, `true`, or `[ 'info' => …, 'emit' => …, 'readOnly' => … ]`. `$options`: `presence`, `count`, `history` (a number, or `[ 'last', 'seconds' ]`), `emit` and `webhook` (names, or `'*'`), `public`, `seal`. A public room may have no rule ([rooms](https://docs.wordplus.cloud/apps/rooms/)). `chat:{pair}` is a room of the two people its name holds, `chat:34:42`, and nobody else: it needs no rule, and a rule it has is asked only about those two, with `other` in `$p`. A public room takes no `{pair}` |
+| `room( $pattern, fn ( $user, array $p, $room ) => $answer, $options = [] )` | rooms by pattern (`order:{id}`): who may join, answered `false`, `true`, or `[ 'info' => …, 'emit' => …, 'readOnly' => … ]`. `$options`: `presence`, `count`, `history` (a number, or `[ 'last', 'seconds' ]`), `emit` and `webhook` (names, or `'*'`), `occupancy` (`room.occupied` and `room.vacated`: at once by default, `false` never, or a number of seconds, at most 60, the vacated waits for the room to fill again, neither said for a page that comes back within them), `public`, `seal`. A public room may have no rule ([rooms](https://docs.wordplus.cloud/apps/rooms/)). `chat:{pair}` is a room of the two people its name holds, `chat:34:42`, and nobody else: it needs no rule, and a rule it has is asked only about those two, with `other` in `$p`. A public room takes no `{pair}` |
 | `kind( $kind, fn ( $rest, $user, $label ) => bool, $newest = null )` | keys of your own kind ([encryption](https://docs.wordplus.cloud/apps/encryption/#your-own-sealed-values)) |
 | `fallback( fn ( $user, $room ) => $answer, fn ( $room ) => $options )` | the rooms no pattern owns, and what they are. In Laravel, `routes/channels.php` |
 | `on( $type, fn ( array $event ) => … )` | the events of a [webhook](https://docs.wordplus.cloud/apps/sending/#webhooks): the name of a browser event, `room.occupied`, `room.vacated`, `member.joined`, `member.left`, `user.online`, `user.offline`, `stream.live`, `stream.ended`, `call.ended`, `group.joined`, `group.left`, `stream.joined`, `stream.left`, `webhook.test`, or `'*'` |
@@ -67,6 +68,8 @@ They throw `\InvalidArgumentException` for what they cannot sign: a user id call
 
 The routes take JSON POSTs only: another method gets `405`, and a body that is not JSON `415`. A page on another site cannot send JSON without asking first, and it is never allowed to. A refusal is part of the answer (`denied`), not an HTTP error.
 
+The webhook answers `401` (`missing_signature`, `stale_signature`, `bad_signature`) for a request WordPlus Cloud did not sign, `401` (`replayed_signature`) for a copy of a delivery it took already (each is taken once within its 5 minutes, and WordPlus Cloud signs each try anew), and `500` when a handler threw (`handler_failed`) or its deliveries could not be kept (`store_failed`), so WordPlus Cloud sends it again later.
+
 | Method | What it answers |
 |---|---|
 | `authorize( $rooms, $user )` | `[ 'token', 'exp', 'keys', 'denied' ]` |
@@ -85,11 +88,12 @@ The routes take JSON POSTs only: another method gets `405`, and a body that is n
 | `to( $rooms )->except( $tab )->emit( $event, $data = null, [ 'seal' => false ] )` | to one room or up to 1,000. Data up to 1 MB. The kept event ids, by room ([sending](https://docs.wordplus.cloud/apps/sending/)) |
 | `toUser( $users )->emit( $event, $data )` | to every tab and device of one user or up to 1,000, sealed with the key of each. Chains with `to()` |
 | `toEveryone()->except( $tab )->emit( $event, $data )` | to every page and app connected now, signed in or not, never sealed or kept |
-| `batch( [ [ 'rooms', 'users', 'everyone', 'event', 'data', 'except', 'seal' ], … ] )` | several events, each sent as its own emit, one after another: any number. The kept ids, by room, for each |
+| `batch( [ [ 'rooms', 'users', 'everyone', 'event', 'data', 'except', 'seal' ], … ] )` | several events, any number, in as few requests as WordPlus Cloud takes, 100 parts to a request, not one an event. An event it would refuse throws before anything is sent. The kept ids, by room, for each |
 | `room( $name )` | one room, by its name alone: `->emit( $event, $data, $options )`, `->count()`, `->members()` → `[ 'count', 'list' ]` (the first 1,000 members of a presence room, their info opened), `->history( [ 'before', 'after', 'limit', 'days' ] )`, `->forget( $id = null )`, `->remove( $user )`, `->removeEveryone()`, `->recheck( $user )`, `->recheckEveryone()`. `in( $room )` and `->kick( $user )` are their old names, and still work |
+| `histories( [ $room => [ 'after', 'limit' ], … ] )` | the history of many rooms at once, each after its own event id, 100 rooms to a request, each as `room( $name )->history()` gives it, by room. A realtime server from before it is asked room by room |
 | `online()` | `->has( $user )`, `->states( $users )`, `->count()`, `->list( $cursor, $limit )` |
 | `listRooms( [ 'prefix', 'cursor', 'limit' ] )` | `[ 'count', 'rooms' => [ [ 'name', 'count', 'connections' ] ], 'next'? ]`: the rooms someone is in now ([sending](https://docs.wordplus.cloud/apps/sending/#the-rooms-in-use)) |
-| `user( $id )` | one user: `->emit( $event, $data, [ 'seal', 'except' ] )`, as `toUser( $id )` sends it, `->get()`, `->disconnect()`, `->ask( $event, $data, [ 'timeout', 'all', 'seal' ] )`: their state, out of everything at once, and their pages asked, `timeout` 1,000 to 60,000 ms, 10,000 by default ([a user](https://docs.wordplus.cloud/apps/sending/#a-user)) |
+| `user( $id )` | one user: `->emit( $event, $data, [ 'seal', 'except' ] )`, as `toUser( $id )` sends it, `->get()`, `->disconnect()`, `->ask( $event, $data, [ 'timeout', 'all', 'seal' ] )`, `->refresh()`: their state, out of everything at once, their pages asked, `timeout` 1,000 to 60,000 ms, 10,000 by default, and their entry and hidden state told now, so their open pages follow at once rather than when their identity is renewed ([a user](https://docs.wordplus.cloud/apps/sending/#a-user)) |
 | `usage()` | `[ 'connections' => [ 'now', 'limit' ], 'credits' ]` ([what your app uses](https://docs.wordplus.cloud/apps/sending/#what-your-app-uses)) |
 | `webhooks()` | `->deliveries()`, the last 100 tries. `->resend( $id )` → `[ 'delivered', 'status', 'error'? ]`. `->test()` → the same: one `webhook.test` event sent now, which `on( 'webhook.test', … )` hears ([deliveries](https://docs.wordplus.cloud/apps/sending/#deliveries-a-resend-and-a-test)) |
 | `listCalls()`, `call( $name )` | the group calls going on, and `->get()`, `->mute( $user, $track? )` (their microphone, or `camera` or `screen`, → whether it was on), `->letSpeak( $user )` and `->makeListener( $user )` (→ whether they were in it), `->remove( $user )` (→ whether they were in it), `->spotlightOn( $user )` and `->spotlightOff( $user? )` (on the main tiles for everyone, up to four, off for them, or for everyone with no user, → whether it changed anything), `->end()`, the words a host has on the page. `->permit( $user, [ 'publish' => true, 'subscribe' => true ] )` changes either, `subscribe` stopping or starting what they get of the others, and `->spotlight( $user, $on )` is the last two in one ([calls](https://docs.wordplus.cloud/apps/calls/#from-your-server)). What the call holds until it ends, as a host does on the page: `->mute( $user, 'microphone', [ 'hold' => true ] )` and `->unmute( $user )` (Mute and Allow Microphone), `->permit( $user, [ 'publish' => …, 'hold' => true ] )` (Make Listener and its promotion), `->ban( $user, [ 'minutes' => … ] )` (→ `[ 'removed', 'until' ]`, until the call ends with no minutes, at most a week), `->unban( $user )` and `->bans()`, `->rules( [ 'mode', 'locked', 'muted' ] )` (→ the rules now, until everyone has left), `->hand( $user, $up )` and `->lowerHands()`, and `->ask( $user, $devices, $by )`, which keeps nothing. Each takes `'by'`, the host acted for, named in the `call.moderated` webhook ([moderating a group call](https://docs.wordplus.cloud/apps/calls/#moderating-a-group-call)) |
@@ -120,6 +124,19 @@ interface GenerationStore
 ```
 
 Keep them where all your servers see them, and for good: a database row, or a cache that does not evict. In Laravel, `WordPlus\Realtime\Laravel\CacheGenerations` keeps them in a cache store.
+
+## Deliveries
+
+```php
+interface DeliveryStore
+{
+    public function add( string $key, int $seconds ): bool;
+}
+```
+
+Where the webhook keeps the deliveries it took, so a copy of one is refused. `add()` keeps the key for its seconds and answers `true`, or answers `false` when the key is kept already, as Redis SET NX EX and a cache `add()` do. When it throws, the webhook answers `500`, and WordPlus Cloud sends the delivery again later.
+
+`FileDeliveries( $folder = null )` is the default: an empty file for each delivery, in a folder of the system temporary folder unless you name one, which the PHP-FPM workers of a server share. Where several servers take the webhook, give them a store they share ([several servers](php/deploying.md#several-servers)). In Laravel, `WordPlus\Realtime\Laravel\CacheDeliveries` keeps them in the app's default cache store, or the one `WORDPLUS_REALTIME_WEBHOOK_DELIVERIES` names.
 
 ## Helpers
 

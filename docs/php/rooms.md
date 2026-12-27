@@ -63,6 +63,7 @@ $realtime->room( 'product:{id}', null, [ 'public' => true, 'count' => true ] );
 | `presence` | off | Its members are listed, with their info, and `join` and `leave` tell the others ([presence](presence.md)) |
 | `count` | off | A live count of who is in it, at any size, without a list |
 | `webhook` | none | Which of the page events your server gets too ([sending from your server](sending.md#webhooks)) |
+| `occupancy` | at once | When your server hears `room.occupied` and `room.vacated`: `false` never, or a number of seconds, up to 60, the vacated waits for the room to fill again, neither said for a page that comes back within them, as a reload or the next page of your app does |
 | `public` | off | Anyone may join, signed in or not. Its grant names no user, so it may sit in a page a CDN caches |
 | `seal` | on | Its events, its member info and its history are sealed with the room key ([encryption](encryption.md)) |
 

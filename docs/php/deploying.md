@@ -79,7 +79,25 @@ Behind a proxy that ends TLS, let PHP see HTTPS, so the session cookie is sent a
 
 ## Several servers
 
-Nothing realtime is kept on your servers: any of them answers any request, and sending works from all of them. Only moving keys on keeps a little state, the key generations, in a store they share, such as a table every server reads ([encryption](encryption.md#when-someone-loses-access)).
+Nothing realtime is kept on your servers: any of them answers any request, and sending works from all of them. Two things keep a little state. Moving keys on keeps the key generations, in a store they share, such as a table every server reads ([encryption](encryption.md#when-someone-loses-access)). The webhook keeps the deliveries it took for 10 minutes, so a copy of one is refused: in a folder of each server by default, which its PHP-FPM workers share. Where several servers take the webhook, give it a store they share as `webhook_deliveries`, such as Redis:
+
+```php
+use WordPlus\Realtime\DeliveryStore;
+use WordPlus\Realtime\Realtime;
+
+final class RedisDeliveries implements DeliveryStore
+{
+    public function __construct( private \Redis $redis ) {}
+
+    // Kept for its seconds, or false when it was kept already.
+    public function add( string $key, int $seconds ): bool
+    {
+        return true === $this->redis->set( $key, 1, [ 'nx', 'ex' => $seconds ] );
+    }
+}
+
+$realtime = Realtime::fromEnvironment( [ 'webhook_deliveries' => new RedisDeliveries( $redis ), /* … */ ] );
+```
 
 ## Content Security Policy
 

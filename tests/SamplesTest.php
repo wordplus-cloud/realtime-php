@@ -112,7 +112,7 @@ final class SamplesTest extends TestCase
     public function testFewBlocksAreFragments(): void
     {
         $fragments = array_map(static fn (array $block) => $block['page'].':'.$block['line'], array_filter(self::blocks(), static fn (array $block) => $block['fragment']));
-        $this->assertSame(['docs/laravel/deploying.md:44', 'docs/laravel/getting-started.md:49'], array_values($fragments));
+        $this->assertSame(['docs/laravel/deploying.md:45', 'docs/laravel/getting-started.md:49'], array_values($fragments));
     }
 
     public function testWhatTheBlocksCallIsThere(): void

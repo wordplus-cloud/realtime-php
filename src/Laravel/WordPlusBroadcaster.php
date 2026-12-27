@@ -29,7 +29,7 @@ use WordPlus\Realtime\RealtimeError;
 final class WordPlusBroadcaster extends Broadcaster
 {
     /** The room options a channel's third argument may hold. */
-    private const OPTIONS = ['presence', 'count', 'history', 'emit', 'webhook', 'public', 'seal'];
+    private const OPTIONS = ['presence', 'count', 'history', 'emit', 'webhook', 'occupancy', 'public', 'seal'];
 
     private ?Realtime $resolved = null;
 

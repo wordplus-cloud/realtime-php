@@ -11,10 +11,13 @@ use Illuminate\Broadcasting\PrivateChannel;
 use Illuminate\Contracts\Broadcasting\ShouldBroadcastNow;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Broadcast;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Route;
 use Orchestra\Testbench\Attributes\DefineEnvironment;
 use Orchestra\Testbench\TestCase;
+use WordPlus\Realtime\FileDeliveries;
 use WordPlus\Realtime\Keys;
+use WordPlus\Realtime\Laravel\CacheDeliveries;
 use WordPlus\Realtime\Laravel\Facades\Realtime as RealtimeFacade;
 use WordPlus\Realtime\Laravel\RealtimeServiceProvider;
 use WordPlus\Realtime\Realtime;
@@ -246,6 +249,72 @@ final class LaravelTest extends TestCase
         $this->assertCount(1, $seen);
     }
 
+    /** @return array<string, string> a webhook's headers for `$body` at `$path`, signed now as the realtime server signs them */
+    private static function hookHeaders(string $body, string $path = '/wordplus/realtime/webhook'): array
+    {
+        $timestamp = (string) time();
+
+        return [
+            'Content-Type' => 'application/json',
+            'X-WordPlus-Site' => 's1500000007',
+            'X-WordPlus-Timestamp' => $timestamp,
+            'X-WordPlus-Signature' => hash_hmac('sha256', $timestamp."\nPOST\n".$path."\n".hash('sha256', $body), hash_hmac('sha256', 'wordplus-realtime webhook v1', 'test-secret', true)),
+        ];
+    }
+
+    public function test_the_webhook_takes_a_delivery_once_keeping_it_in_the_apps_cache_store()
+    {
+        $this->assertInstanceOf(CacheDeliveries::class, (new \ReflectionProperty(Realtime::class, 'deliveries'))->getValue(app(Realtime::class)));
+
+        $body = (string) json_encode(['events' => [['id' => 'a', 'at' => 1, 'type' => 'user.online', 'user' => '42']]]);
+        $headers = self::hookHeaders($body);
+
+        $this->call('POST', '/wordplus/realtime/webhook', [], [], [], $this->transformHeadersToServerVars($headers), $body)->assertNoContent();
+        $this->call('POST', '/wordplus/realtime/webhook', [], [], [], $this->transformHeadersToServerVars($headers), $body)
+            ->assertUnauthorized()
+            ->assertExactJson(['code' => 'replayed_signature']);
+        $this->assertTrue(Cache::has('wordplus-realtime:webhook:'.$headers['X-WordPlus-Signature']));
+    }
+
+    #[DefineEnvironment('deliveriesStore')]
+    public function test_the_webhook_keeps_its_deliveries_in_the_cache_store_the_config_names()
+    {
+        $body = (string) json_encode(['events' => []]);
+        $headers = self::hookHeaders($body);
+
+        $this->call('POST', '/wordplus/realtime/webhook', [], [], [], $this->transformHeadersToServerVars($headers), $body)->assertNoContent();
+        $this->assertTrue(Cache::store('deliveries')->has('wordplus-realtime:webhook:'.$headers['X-WordPlus-Signature']));
+        $this->assertFalse(Cache::has('wordplus-realtime:webhook:'.$headers['X-WordPlus-Signature']));
+    }
+
+    protected function deliveriesStore($app): void
+    {
+        $app['config']->set('cache.stores.deliveries', ['driver' => 'array']);
+        $app['config']->set('wordplus-realtime.webhook_deliveries', 'deliveries');
+    }
+
+    #[DefineEnvironment('nullCache')]
+    public function test_the_webhook_keeps_its_deliveries_in_files_where_the_cache_keeps_nothing()
+    {
+        // The null store answers every add() false: in it, every delivery would be refused as a copy.
+        $this->assertInstanceOf(FileDeliveries::class, (new \ReflectionProperty(Realtime::class, 'deliveries'))->getValue(app(Realtime::class)));
+    }
+
+    protected function nullCache($app): void
+    {
+        $app['config']->set('cache.stores.nothing', ['driver' => 'null']);
+        $app['config']->set('cache.default', 'nothing');
+    }
+
+    public function test_a_channel_says_when_the_webhook_hears_room_occupied_and_room_vacated()
+    {
+        Broadcast::channel('lobby.{id}', static fn () => true, ['occupancy' => 30]);
+        $this->actingAs($this->user(42, 'Ann'));
+
+        $grant = $this->postJson('/wordplus/realtime/auth', ['rooms' => ['lobby.1']])->assertOk()->json();
+        $this->assertSame(['lobby.1' => ['o' => 30]], self::claims($grant['token'])['r']);
+    }
+
     public function test_a_page_gets_its_settings_and_the_facade_emits()
     {
         $this->actingAs($this->user(42, 'Ann'));
@@ -271,7 +340,8 @@ final class LaravelTest extends TestCase
     {
         // What the package's own routes, the broadcaster and the queries call, never an app.
         $internal = ['authorize', 'publicGrants', 'authorizeCall', 'callKey', 'keysAnswer', 'file', 'respondFile', 'address',
-            'routeOf', 'handle', 'webhook', 'respond', 'answerRequest', 'emitEvent', 'request', 'sealedFor', 'opened'];
+            'routeOf', 'handle', 'webhook', 'respond', 'answerRequest', 'emitEvent', 'request', 'sealedFor', 'opened',
+            'keptEvents', 'profileState'];
         $doc = (string) (new \ReflectionClass(RealtimeFacade::class))->getDocComment();
         preg_match_all('/@method static \S+ (\w+)\(/', $doc, $named);
 

@@ -6,6 +6,8 @@ namespace WordPlus\Realtime\Tests;
 
 use PHPUnit\Framework\TestCase;
 use WordPlus\Realtime\Binary;
+use WordPlus\Realtime\DeliveryStore;
+use WordPlus\Realtime\FileDeliveries;
 use WordPlus\Realtime\GenerationStore;
 use WordPlus\Realtime\Keys;
 use WordPlus\Realtime\Patterns;
@@ -24,13 +26,34 @@ final class RealtimeTest extends TestCase
     /** @var list<array{method: string, url: string, path: string, headers: array<string, string>, body: mixed, raw: ?string}> */
     private array $sent = [];
 
+    /** The folder of this test's webhook deliveries, made when first used and removed after the test. */
+    private ?string $deliveries = null;
+
     public static function setUpBeforeClass(): void
     {
         self::$v = json_decode((string) file_get_contents(__DIR__.'/../spec/vectors.json'), true);
     }
 
+    protected function tearDown(): void
+    {
+        // The webhook of the vectors is signed at one time, so its delivery is the same in every run: a folder kept from one
+        // run would refuse it in the next.
+        if (null !== $this->deliveries && is_dir($this->deliveries)) {
+            array_map('unlink', glob($this->deliveries.'/*') ?: []);
+            rmdir($this->deliveries);
+        }
+
+        parent::tearDown();
+    }
+
+    private function deliveries(): string
+    {
+        return $this->deliveries ??= sys_get_temp_dir().DIRECTORY_SEPARATOR.'wordplus-realtime-test-'.bin2hex(random_bytes(8));
+    }
+
     /**
-     * An app whose requests to the realtime server are recorded and answered by `$answer( $path )`.
+     * An app whose requests to the realtime server are recorded and answered by `$answer( $path, $body )`, and whose
+     * webhook keeps its deliveries in this test's own folder.
      *
      * @param array<string, mixed> $options
      */
@@ -42,11 +65,13 @@ final class RealtimeTest extends TestCase
             'local_key' => self::$v['local_key'],
             'api' => 'https://rest.example.test',
             'profile' => static fn ($user) => ['name' => 'User '.$user, 'avatar' => 'https://example.com/'.$user.'.png'],
+            'webhook_deliveries' => new FileDeliveries($this->deliveries()),
             'http' => function (string $method, string $url, array $headers, ?string $body) use ($answer) {
                 $path = substr($url, strlen('https://rest.example.test'));
-                $this->sent[] = ['method' => $method, 'url' => $url, 'path' => $path, 'headers' => $headers, 'body' => null === $body ? null : json_decode($body, true), 'raw' => $body];
+                $decoded = null === $body ? null : json_decode($body, true);
+                $this->sent[] = ['method' => $method, 'url' => $url, 'path' => $path, 'headers' => $headers, 'body' => $decoded, 'raw' => $body];
 
-                return ['status' => 200, 'body' => (string) json_encode(null === $answer ? ['ok' => true] : $answer($path))];
+                return ['status' => 200, 'body' => (string) json_encode(null === $answer ? ['ok' => true] : $answer($path, $decoded))];
             },
         ], static fn ($value) => null !== $value));
     }
@@ -217,6 +242,28 @@ final class RealtimeTest extends TestCase
 
         $claims = $this->claims($realtime->authorize(['a:1', 'b:1'], 42)['token'], 'wordplus-realtime channels v1');
         $this->assertSame([20, 20], [$claims['r']['a:1']['h'][0], $claims['r']['b:1']['h'][0]]);
+    }
+
+    /** As wordplus/realtime 315a791 and @wordplus/realtime say it: `o` in the token, and nothing for at once, as before. */
+    public function testARoomsTokenSaysWhenTheWebhookHearsRoomOccupiedAndRoomVacatedAtOnceNeverOrAfterUpTo60Seconds(): void
+    {
+        $realtime = $this->app()
+            ->room('a:{id}', static fn () => true, ['webhook' => '*'])
+            ->room('b:{id}', static fn () => true, ['occupancy' => true])
+            ->room('c:{id}', static fn () => true, ['occupancy' => false])
+            ->room('d:{id}', static fn () => true, ['webhook' => '*', 'occupancy' => 20])
+            ->room('e:{id}', static fn () => true, ['occupancy' => 600])
+            ->room('f:{id}', static fn () => true, ['occupancy' => 0])
+            ->room('g:{id}', static fn () => true, ['occupancy' => null]);
+
+        $r = $this->claims($realtime->authorize(['a:1', 'b:1', 'c:1', 'd:1', 'e:1', 'f:1', 'g:1'], 42)['token'], 'wordplus-realtime channels v1')['r'];
+        $this->assertSame(['w' => '*'], $r['a:1']);
+        $this->assertArrayNotHasKey('o', $r['b:1']);
+        $this->assertSame(0, $r['c:1']['o']);
+        $this->assertSame(['w' => '*', 'o' => 20], $r['d:1']);
+        $this->assertSame(60, $r['e:1']['o']);
+        $this->assertSame(0, $r['f:1']['o']);
+        $this->assertArrayNotHasKey('o', $r['g:1']);
     }
 
     public function test_a_rooms_history_keeps_a_part_of_a_day_and_the_cloud_limit_when_days_is_missing_or_not_above_0()
@@ -1238,12 +1285,41 @@ final class RealtimeTest extends TestCase
         $this->assertSame(['path' => '/wordplus/realtime/emit', 'body' => ['users' => ['7'], 'event' => 'plain', 'data' => 1]], array_intersect_key($this->sent[1], ['path' => 1, 'body' => 1]));
     }
 
-    public function test_a_batch_sends_each_event_and_a_refusal_is_thrown_with_the_servers_reason()
+    public function test_a_batch_goes_in_as_few_requests_as_the_server_takes_each_event_given_its_own_ids_and_a_refusal_is_thrown_with_the_servers_reason()
     {
-        $realtime = $this->app();
+        $realtime = $this->app([], static fn (string $path, ?array $body) => ['ok' => true, 'ids' => str_ends_with($path, '/batch')
+            ? array_map(static fn (array $e) => isset($e['rooms']) ? [$e['rooms'][0] => $e['rooms'][0].'-id'] : [], $body['events'])
+            : ['r0' => 'one']]);
         $realtime->room('r{n}', null, ['public' => true]);
-        $realtime->batch(array_map(static fn ($i) => ['rooms' => 'r'.$i, 'event' => 'e'], range(0, 2)));
-        $this->assertSame(['/wordplus/realtime/emit', '/wordplus/realtime/emit', '/wordplus/realtime/emit'], array_column($this->sent, 'path'));
+
+        // Three events, three rooms: one request, not one an event.
+        $this->assertSame([['r0' => 'r0-id'], ['r1' => 'r1-id'], ['r2' => 'r2-id']], $realtime->batch(array_map(static fn ($i) => ['rooms' => 'r'.$i, 'event' => 'e'], range(0, 2))));
+        $this->assertSame(['/wordplus/realtime/emit/batch'], array_column($this->sent, 'path'));
+        $this->assertCount(3, $this->sent[0]['body']['events']);
+
+        // 150 parts: two requests, and each event's ids where its parts went.
+        $this->sent = [];
+        $answered = $realtime->batch(array_map(static fn ($i) => ['rooms' => 'r'.$i, 'event' => 'e'], range(0, 149)));
+        $this->assertSame([100, 50], array_map(static fn (array $s) => count($s['body']['events']), $this->sent));
+        $this->assertCount(150, $answered);
+        $this->assertSame(['r149' => 'r149-id'], $answered[149]);
+
+        // One part in all is a plain emit, whichever event holds it, and an event with nowhere to go sends nothing.
+        $this->sent = [];
+        $this->assertSame([[], ['r0' => 'one']], $realtime->batch([['event' => 'e'], ['rooms' => 'r0', 'event' => 'e']]));
+        $this->assertSame(['/wordplus/realtime/emit'], array_column($this->sent, 'path'));
+
+        // An event the server would refuse throws before anything is sent.
+        $this->sent = [];
+        foreach (['bad_room' => ['rooms' => 'bad room', 'event' => 'e'], 'bad_request' => ['event' => '']] as $code => $bad) {
+            try {
+                $realtime->batch([['rooms' => 'r1', 'event' => 'e'], $bad]);
+                $this->fail('No refusal');
+            } catch (RealtimeError $e) {
+                $this->assertSame($code, $e->errorCode);
+            }
+        }
+        $this->assertSame([], $this->sent);
 
         $refusing = $this->app(['http' => static fn () => ['status' => 413, 'body' => '{"ok":false,"error":"too_large"}']]);
 
@@ -1504,6 +1580,95 @@ final class RealtimeTest extends TestCase
         $this->assertSame(['user' => '7', 'seconds' => 600], $this->sent[20]['body']);
     }
 
+    public function testManyRoomsHistoryIsReadInOneRequestOpenedAndRoomByRoomFromARealtimeServerWithoutIt(): void
+    {
+        $sealed = $this->keys()->sealJson(['url' => 'https://docs.example/a/'], 'ch:pages:1:1');
+        $realtime = $this->app([], static fn () => ['ok' => true, 'rooms' => [
+            ['room' => 'pages:1', 'events' => [['id' => '7-0', 'at' => 7, 'event' => 'page', 'data' => $sealed, 'from' => '34']], 'more' => false],
+            ['room' => 'pages:2', 'events' => [], 'more' => true],
+        ]]);
+        $realtime->room('pages:{id}', static fn () => true, ['history' => 10]);
+
+        $read = $realtime->histories(['pages:1' => ['after' => '6-0'], 'pages:2' => []]);
+        $this->assertCount(1, $this->sent);
+        $this->assertSame(['POST', '/wordplus/realtime/history/batch'], [$this->sent[0]['method'], $this->sent[0]['path']]);
+        $this->assertSame(['rooms' => [['room' => 'pages:1', 'after' => '6-0'], ['room' => 'pages:2']]], $this->sent[0]['body']);
+        $this->assertSame([
+            'pages:1' => ['events' => [['id' => '7-0', 'at' => 7, 'event' => 'page', 'data' => ['url' => 'https://docs.example/a/'], 'from' => '34']], 'more' => false],
+            'pages:2' => ['events' => [], 'more' => true],
+        ], $read);
+
+        // 150 rooms: two requests of 100 and 50.
+        $this->sent = [];
+        $realtime->histories(array_fill_keys(array_map(static fn ($i) => 'pages:'.$i, range(0, 149)), ['limit' => 5]));
+        $this->assertSame([100, 50], array_map(static fn (array $s) => count($s['body']['rooms']), $this->sent));
+        $this->assertSame(['room' => 'pages:0', 'limit' => 5], $this->sent[0]['body']['rooms'][0]);
+
+        // A realtime server without the route: each room asked as before, a room named by digits too.
+        $older = [];
+        $old = $this->app(['http' => static function (string $method, string $url) use (&$older) {
+            $path = substr($url, strlen('https://rest.example.test'));
+            $older[] = $path;
+
+            return str_ends_with($path, '/history/batch') ? ['status' => 404, 'body' => 'Not Found'] : ['status' => 200, 'body' => '{"ok":true,"events":[],"more":false}'];
+        }]);
+        $this->assertSame(['pages:1' => ['events' => [], 'more' => false], '42' => ['events' => [], 'more' => false]], $old->histories(['pages:1' => ['after' => '7-0'], '42' => []]));
+        $this->assertSame(['/wordplus/realtime/history/batch', '/wordplus/realtime/rooms/pages%3A1/history?after=7-0', '/wordplus/realtime/rooms/42/history'], $older);
+
+        // Any other refusal is thrown.
+        $refusing = $this->app(['http' => static fn () => ['status' => 400, 'body' => '{"ok":false,"error":"bad_room"}']]);
+
+        try {
+            $refusing->histories(['pages:1' => []]);
+            $this->fail('No refusal');
+        } catch (RealtimeError $e) {
+            $this->assertSame('bad_room', $e->errorCode);
+        }
+    }
+
+    public function testAUsersEntryAndHiddenStateAreToldNowWithTheIdAsTheAppGaveItAndOneWithoutAProfileIsForgotten(): void
+    {
+        $hidden = [];
+        $realtime = $this->app([
+            // The id as the app gives it: 42 a number, which a string would not match.
+            'profile' => static fn ($user) => 42 === $user ? ['name' => 'Ann'] : null,
+            'hidden' => static function ($user) use (&$hidden) {
+                return in_array($user, $hidden, true);
+            },
+        ], static fn () => ['ok' => true, 'profile' => 'set', 'sockets' => 1]);
+
+        $realtime->user(42)->refresh();
+        $this->assertSame(['POST', '/wordplus/realtime/users/42/profile'], [$this->sent[0]['method'], $this->sent[0]['path']]);
+        $this->assertFalse($this->sent[0]['body']['hidden']);
+        $this->assertSame(42, $this->sent[0]['body']['profile']['user_id']);
+        $this->assertSame('Ann', $this->keys()->open($this->sent[0]['body']['profile']['name']));
+        // What the identity's token carries for them: the same fields, and the same hash of the entry.
+        $identity = $this->claims($realtime->identity(42)['token'], 'wordplus-realtime channels v1');
+        $this->assertSame($identity['pdh'], $this->sent[0]['body']['pdh']);
+        $this->assertSame(array_keys($identity['pd']), array_keys($this->sent[0]['body']['profile']));
+
+        $hidden[] = 42;
+        $realtime->user(42)->refresh();
+        $this->assertTrue($this->sent[1]['body']['hidden']);
+
+        $realtime->user('7')->refresh();
+        $this->assertSame(['path' => '/wordplus/realtime/users/7/profile', 'body' => ['profile' => null, 'hidden' => false]], array_intersect_key($this->sent[2], ['path' => 1, 'body' => 1]));
+
+        // Cut off from the keys: forgotten too.
+        $this->app(['has_keys' => static fn () => false])->user(42)->refresh();
+        $this->assertSame(['profile' => null, 'hidden' => false], $this->sent[3]['body']);
+
+        $old = $this->app(['http' => static fn () => ['status' => 404, 'body' => 'Not Found']]);
+
+        try {
+            $old->user(42)->refresh();
+            $this->fail('No refusal');
+        } catch (RealtimeError $e) {
+            $this->assertSame('http_404', $e->errorCode);
+            $this->assertSame(404, $e->status);
+        }
+    }
+
     /** @return array<string, string> a webhook's headers, signed as the realtime server signs them */
     private function hookHeaders(string $body, ?string $timestamp = null): array
     {
@@ -1602,10 +1767,111 @@ final class RealtimeTest extends TestCase
         $now -= 400;
         $this->assertSame(204, $send($good)['status']);
 
+        // Signed at another time, as a delivery taken already is refused.
         $realtime->on('room.occupied', static function () {
             throw new \RuntimeException('down');
         });
-        $this->assertSame(500, @$send($good)['status']);
+        $this->assertSame(500, @$send($this->hookHeaders(self::$v['webhook']['body'], (string) ($now - 1)))['status']);
+    }
+
+    /**
+     * A delivery is taken once (wordplus/realtime 3aa49a6, security review 2026-12-02): its signature is kept for twice
+     * its window, so a copy of it sent again within the 300 seconds either side of its time is refused. The realtime
+     * server signs each try anew, with the time it sends it at, so the same events tried again are taken.
+     */
+    public function testAWebhookTakesADeliveryOnceRefusingACopyWithinItsWindowAndTakesTheSameEventsSignedAnew(): void
+    {
+        $now = (int) self::$v['webhook']['timestamp'];
+        $realtime = $this->app(['now' => static function () use (&$now) {
+            return $now;
+        }]);
+        $got = 0;
+        $realtime->on('user.online', static function () use (&$got) {
+            ++$got;
+        });
+        $body = (string) json_encode(['events' => [['id' => 'w1', 'type' => 'user.online', 'user' => '2', 'at' => 9]]]);
+        $path = self::$v['webhook']['path'];
+
+        $this->assertSame(204, $realtime->webhook($body, $this->hookHeaders($body), $path)['status']);
+        $this->assertSame(['status' => 401, 'body' => ['code' => 'replayed_signature']], $realtime->webhook($body, $this->hookHeaders($body), $path));
+        $this->assertSame(1, $got, 'its events handed out once');
+
+        // Tried again by the server: the same events, signed at another time.
+        $this->assertSame(204, $realtime->webhook($body, $this->hookHeaders($body, (string) ($now - 1)), $path)['status']);
+        $this->assertSame(2, $got);
+
+        // A request that isn't signed keeps nothing: only a signature that held is kept.
+        $other = $this->hookHeaders($body, (string) ($now - 2));
+        $this->assertSame(['code' => 'bad_signature'], $realtime->webhook($body.' ', $other, $path)['body']);
+        $this->assertSame(204, $realtime->webhook($body, $other, $path)['status']);
+        $this->assertSame(3, $got);
+
+        // Once out of its window the copy is stale, whatever was kept.
+        $now += 400;
+        $this->assertSame(['code' => 'stale_signature'], $realtime->webhook($body, $this->hookHeaders($body), $path)['body']);
+    }
+
+    public function testAWebhookKeepsItsDeliveriesWhereTheAppSaysForServersThatShareThemAndAnswers500WhenThatStoreFails(): void
+    {
+        $shared = new class() implements DeliveryStore {
+            /** @var array<string, int> */
+            public array $kept = [];
+
+            public function add(string $key, int $seconds): bool
+            {
+                if (isset($this->kept[$key])) {
+                    return false;
+                }
+
+                $this->kept[$key] = $seconds;
+
+                return true;
+            }
+        };
+        $now = static fn () => (int) self::$v['webhook']['timestamp'];
+        $send = fn (Realtime $realtime) => $realtime->webhook(self::$v['webhook']['body'], $this->hookHeaders(self::$v['webhook']['body']), self::$v['webhook']['path']);
+
+        $this->assertSame(204, $send($this->app(['now' => $now, 'webhook_deliveries' => $shared]))['status']);
+        $this->assertSame(['code' => 'replayed_signature'], $send($this->app(['now' => $now, 'webhook_deliveries' => $shared]))['body']);
+        $this->assertSame(['wordplus-realtime:webhook:'.self::$v['webhook']['signature'] => 600], $shared->kept);
+
+        $failing = $this->app(['now' => $now, 'webhook_deliveries' => new class() implements DeliveryStore {
+            public function add(string $key, int $seconds): bool
+            {
+                throw new \RuntimeException('down');
+            }
+        }]);
+        $log = tempnam(sys_get_temp_dir(), 'wordplus-log');
+        $before = ini_set('error_log', $log);
+
+        try {
+            $this->assertSame(['status' => 500, 'body' => ['code' => 'store_failed']], $send($failing));
+            $this->assertStringContainsString('the webhook could not keep its delivery: down', (string) file_get_contents($log));
+        } finally {
+            ini_set('error_log', (string) $before);
+            unlink($log);
+        }
+    }
+
+    public function testTheFileStoreKeepsADeliveryForItsSecondsAcrossItsWorkersAndTakesItAgainOnceTheyArePast(): void
+    {
+        $folder = $this->deliveries();
+        $files = new FileDeliveries($folder);
+
+        $this->assertTrue($files->add('a', 600));
+        $this->assertFalse($files->add('a', 600));
+        $this->assertTrue($files->add('b', 600));
+        // Another worker of the server, with a store of its own on the same folder.
+        $this->assertFalse((new FileDeliveries($folder))->add('a', 600));
+
+        // Its seconds past: gone, and taken again.
+        touch($folder.DIRECTORY_SEPARATOR.sha1('a'), time() - 600);
+        $this->assertTrue($files->add('a', 600));
+        $this->assertFalse($files->add('a', 600));
+
+        // A folder it cannot make keeps nothing, and says so: the webhook then answers 500, and the delivery comes again.
+        $this->expectException(\RuntimeException::class);
+        (new FileDeliveries(__FILE__.DIRECTORY_SEPARATOR.'deliveries'))->add('a', 600);
     }
 
     public function test_the_routes_answer_json_posts_only()

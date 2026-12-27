@@ -25,7 +25,7 @@ namespace WordPlus\Realtime;
  */
 final class Realtime
 {
-    public const VERSION = '1.1.0';
+    public const VERSION = '1.2.0';
 
     /**
      * Held for now: RECORDING_AVAILABLE is false until WordPlus Cloud serves the recordings routes for apps. While it is
@@ -90,6 +90,12 @@ final class Realtime
 
     public const WEBHOOK_WINDOW = 300;
 
+    /** What a delivery the webhook took is kept under, with its signature after it. */
+    private const DELIVERY_PREFIX = 'wordplus-realtime:webhook:';
+
+    /** The most seconds a room's vacated waits for it to fill again (`occupancy`). */
+    public const MAX_VACATED_WAIT = 60;
+
     /** A live stream's grant: Easy Stream's key label and audience, its claims in this order (Easy Stream's protocol). */
     public const GRANT_KEY_LABEL = 'easy-stream grant v1';
 
@@ -129,6 +135,9 @@ final class Realtime
 
     private readonly Keys $keys;
 
+    /** Where the webhook keeps the deliveries it took. */
+    private readonly DeliveryStore $deliveries;
+
     /** The rooms the app owns: each pattern's options and rule. */
     private readonly Patterns $rules;
 
@@ -162,6 +171,7 @@ final class Realtime
      *     has_keys?: callable(int|string): bool,
      *     hidden?: callable(int|string): bool,
      *     generations?: GenerationStore,
+     *     webhook_deliveries?: DeliveryStore,
      *     seal?: bool, base?: string, routes?: array<string, string>, headers?: array<string, string>, files?: bool,
      *     worker?: string, rooms?: string, rooms_worker?: string, server?: string, api?: string, token_ttl?: int,
      *     call_token_ttl?: int,
@@ -181,6 +191,9 @@ final class Realtime
         }
 
         $this->keys = new Keys($this->localKey, $options['generations'] ?? null);
+        // The deliveries the webhook took, so a copy of one is refused: in a folder of this server by default, as the
+        // workers of PHP-FPM share no memory. A store the servers share where several of them take the webhook.
+        $this->deliveries = $options['webhook_deliveries'] ?? new FileDeliveries();
         $this->rules = new Patterns();
         $this->callRules = new Patterns();
         $this->groupRules = new Patterns();
@@ -219,8 +232,11 @@ final class Realtime
     /**
      * Rooms the app owns, by pattern (`order:{id}`), who may join, and what they are: `$rule( $user, $params, $room )`
      * answers false, true, or `[ 'info' => …, 'emit' => …, 'readOnly' => … ]` for that user. `$options`: `presence`,
-     * `count`, `history` (a number, or `[ 'last' => …, 'seconds' => … ]`), `emit` and `webhook` (names, or '*'), `public`,
-     * `seal`. A public room may have no rule: anyone joins. The rule with the most characters of its own decides.
+     * `count`, `history` (a number, or `[ 'last' => …, 'seconds' => … ]`), `emit` and `webhook` (names, or '*'),
+     * `occupancy` (when the webhook hears `room.occupied` and `room.vacated`: at once, true and the default, never, false,
+     * or a number of seconds up to 60 the vacated waits for the room to fill again, neither said for a page that comes
+     * back within them, as a reload or the app's next page does), `public`, `seal`. A public room may have no rule:
+     * anyone joins. The rule with the most characters of its own decides.
      *
      * `chat:{pair}` is a room of the two people its name holds, `chat:34:42`, and nobody else: it needs no rule, and a
      * rule it has is asked only about those two, with `other` the other one among `$params`.
@@ -451,10 +467,13 @@ final class Realtime
         return $out;
     }
 
-    /** A user as the realtime server knows them: their state, taking them out of everything at once, asking their pages. */
+    /**
+     * A user as the realtime server knows them: their state, taking them out of everything at once, asking their pages,
+     * telling it what changed.
+     */
     public function user(int|string $id): UserQueries
     {
-        return new UserQueries($this, (string) $id);
+        return new UserQueries($this, (string) $id, $id);
     }
 
     /**
@@ -515,16 +534,140 @@ final class Realtime
     }
 
     /**
-     * Several events at once, each as an emit takes them (`rooms`, `users`, `event`, `data`, `except`, `seal`). The kept
-     * events' ids, by room, for each.
+     * Several events at once, each as an emit takes them (`rooms`, `users`, `everyone`, `event`, `data`, `except`, `seal`),
+     * in as few requests as the realtime server takes (100 parts a request), not one an event: an action that tells
+     * several rooms costs one request. The ids of the kept events, by room, for each. An event it would refuse throws
+     * before anything is sent.
      *
      * @param list<array<string, mixed>> $events
      *
      * @return list<array<string, string>>
+     *
+     * @throws RealtimeError an event it would refuse, or the server's reason
      */
     public function batch(array $events): array
     {
-        return array_map(fn (array $event) => $this->emitEvent($event), $events);
+        $parts = [];
+        $whose = [];
+
+        foreach (array_values($events) as $i => $event) {
+            if (!is_array($event)) {
+                throw new RealtimeError('bad_request');
+            }
+
+            foreach ($this->partsOf($event) as $part) {
+                $parts[] = $part;
+                $whose[] = $i;
+            }
+        }
+
+        $out = array_fill(0, count($events), []);
+
+        // One part in all is a plain emit, whichever event holds it.
+        if (1 === count($parts)) {
+            $ids = $this->signed('POST', '/wordplus/realtime/emit', $parts[0])['ids'] ?? null;
+            $out[$whose[0]] = is_array($ids) ? $ids : [];
+
+            return $out;
+        }
+
+        foreach (array_chunk($parts, self::BATCH) as $c => $chunk) {
+            $ids = $this->signed('POST', '/wordplus/realtime/emit/batch', ['events' => $chunk])['ids'] ?? null;
+            $kept = is_array($ids) && array_is_list($ids) ? $ids : [];
+
+            // Each part's ids go to the event it came from.
+            foreach (array_keys($chunk) as $k) {
+                $i = $whose[$c * self::BATCH + $k];
+                $out[$i] = array_replace($out[$i], is_array($kept[$k] ?? null) ? $kept[$k] : []);
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * The history of many rooms at once, each after its own event id: what `room( $name )->history()` gives for each, by
+     * room, in as few requests as the realtime server takes (100 rooms a request), as a server that reads its rooms every
+     * minute does. A realtime server from before it is asked room by room.
+     *
+     * @param array<string, array{after?: string, limit?: int}> $asks
+     *
+     * @return array<string, array{events: list<array{id: string, at: int, event: string, data: mixed, from?: string}>, more: bool}>
+     *
+     * @throws RealtimeError the server's reason
+     */
+    public function histories(array $asks): array
+    {
+        $out = [];
+
+        foreach (array_chunk(array_keys($asks), self::BATCH) as $chunk) {
+            $rooms = array_map(static function (int|string $room) use ($asks): array {
+                $ask = (array) ($asks[$room] ?? []);
+                $one = ['room' => (string) $room];
+                $after = (string) ($ask['after'] ?? '');
+
+                if ('' !== $after) {
+                    $one['after'] = $after;
+                }
+
+                if (isset($ask['limit'])) {
+                    $one['limit'] = (int) $ask['limit'];
+                }
+
+                return $one;
+            }, $chunk);
+
+            try {
+                $answer = $this->signed('POST', '/wordplus/realtime/history/batch', ['rooms' => $rooms]);
+            } catch (RealtimeError $error) {
+                if ('http_404' !== $error->errorCode && 'not_found' !== $error->errorCode) {
+                    throw $error;
+                }
+
+                // A realtime server from before the batch: each room asked as before.
+                foreach ($chunk as $room) {
+                    $out[$room] = (new RoomQueries($this, (string) $room))->history((array) ($asks[$room] ?? []));
+                }
+
+                continue;
+            }
+
+            $answered = is_array($answer['rooms'] ?? null) ? array_values($answer['rooms']) : [];
+
+            foreach ($chunk as $k => $room) {
+                $one = is_array($answered[$k] ?? null) ? $answered[$k] : [];
+                $out[$room] = ['events' => $this->keptEvents($one['events'] ?? null), 'more' => !empty($one['more'])];
+            }
+        }
+
+        return $out;
+    }
+
+    /**
+     * A room's kept events as the realtime server lists them, opened. @internal: RoomQueries::history() and histories()
+     * call it.
+     *
+     * @return list<array{id: string, at: int, event: string, data: mixed, from?: string}>
+     */
+    public function keptEvents(mixed $events): array
+    {
+        $out = [];
+
+        foreach (is_array($events) ? $events : [] as $e) {
+            if (!is_array($e)) {
+                continue;
+            }
+
+            $event = ['id' => (string) ($e['id'] ?? ''), 'at' => (int) ($e['at'] ?? 0), 'event' => (string) ($e['event'] ?? ''), 'data' => $this->opened($e['data'] ?? null)];
+
+            if (isset($e['from'])) {
+                $event['from'] = (string) $e['from'];
+            }
+
+            $out[] = $event;
+        }
+
+        return $out;
     }
 
     /**
@@ -1202,11 +1345,43 @@ final class Realtime
         $exp = $now + self::clamp((int) ($this->options['token_ttl'] ?? self::TOKEN_TTL), 60, self::MAX_TTL);
         $claims = ['iss' => $this->site, 'aud' => self::IDENTITY_AUDIENCE, 'iat' => $now, 'exp' => $exp, 'sub' => (string) $user, 'pd' => $profile['pd'], 'pdh' => $profile['pdh']];
 
-        if (isset($this->options['hidden']) && true === ($this->options['hidden'])($user)) {
+        if ($this->hides($user)) {
             $claims['hid'] = true;
         }
 
         return ['token' => self::jwt($claims, $this->tokenKey()), 'exp' => $exp];
+    }
+
+    /**
+     * What a user's next identity would carry, as the realtime server takes it to refresh them: their entry in the
+     * directory (null for a user without a profile or cut off from the keys, which it forgets) and whether they hide.
+     * @internal: UserQueries::refresh() calls it.
+     *
+     * @return array{profile: array<string, mixed>|null, pdh?: string, hidden: bool}
+     */
+    public function profileState(int|string $user): array
+    {
+        $hidden = $this->hides($user);
+
+        if (!self::known($user) || !$this->userHasKeys($user)) {
+            return ['profile' => null, 'hidden' => $hidden];
+        }
+
+        $plain = $this->profileOf($user);
+
+        if (null === $plain) {
+            return ['profile' => null, 'hidden' => $hidden];
+        }
+
+        $profile = $this->keys->profile($user, $plain, $this->sealing());
+
+        return ['profile' => $profile['pd'], 'pdh' => $profile['pdh'], 'hidden' => $hidden];
+    }
+
+    /** Whether the app keeps the user out of who is online (`hidden`). */
+    private function hides(int|string $user): bool
+    {
+        return isset($this->options['hidden']) && true === ($this->options['hidden'])($user);
     }
 
     /** Moves a room's key on, when someone lost access to it; needs `generations`. */
@@ -1448,7 +1623,8 @@ final class Realtime
     /**
      * A webhook from the realtime server, as its request came (`$raw` the body as sent, `$path` with its query): checked,
      * its events opened and handed to the handlers on() set. Answers 204 once every handler is done, 401 for a request
-     * the realtime server didn't sign, 500 when a handler threw (the realtime server sends the batch again later).
+     * the realtime server didn't sign or a copy of a delivery taken already, 500 when a handler threw or the deliveries
+     * could not be kept (the realtime server sends the batch again later).
      *
      * @param array<string, string|list<string>> $headers the request's headers, any case
      *
@@ -1480,6 +1656,20 @@ final class Realtime
 
         if (!hash_equals($expected, $signature)) {
             return ['status' => 401, 'body' => ['code' => 'bad_signature']];
+        }
+
+        // A delivery is taken once: a copy of it within its window is refused, as anyone who caught one could send its
+        // events to the handlers again. It carries no id of its own, so it is known by its signature, which covers its
+        // time, path and body, kept for twice the window. The realtime server signs each try anew, so a delivery tried
+        // again is taken.
+        try {
+            if (!$this->deliveries->add(self::DELIVERY_PREFIX.$expected, 2 * self::WEBHOOK_WINDOW)) {
+                return ['status' => 401, 'body' => ['code' => 'replayed_signature']];
+            }
+        } catch (\Throwable $error) {
+            error_log('wordplus-realtime: the webhook could not keep its delivery: '.$error->getMessage());
+
+            return ['status' => 500, 'body' => ['code' => 'store_failed']];
         }
 
         $decoded = json_decode($raw, true);
@@ -1563,16 +1753,30 @@ final class Realtime
     }
 
     /**
-     * What an emit sends: each sealed room's own copy, the others together, each user's own copy; the kept events' ids
-     * by room. @internal: Emitter and batch() call it.
+     * Sends one event, as batch() does: the ids of the kept events, by room. @internal: the emitters call it.
      *
-     * @param array<string, mixed> $event `rooms`, `users`, `event`, `data`, `except`, `seal`
+     * @param array<string, mixed> $event `rooms`, `users`, `everyone`, `event`, `data`, `except`, `seal`
      *
      * @return array<string, string>
      *
-     * @throws RealtimeError the server's reason
+     * @throws RealtimeError an event it would refuse, or the server's reason
      */
     public function emitEvent(array $event): array
+    {
+        return $this->batch([$event])[0];
+    }
+
+    /**
+     * What an emit sends, as the realtime server takes it (`/emit` one, `/emit/batch` several): each sealed room's own
+     * copy, the others together, each user's own copy sealed with their key. Throws for an event it would refuse.
+     *
+     * @param array<string, mixed> $event
+     *
+     * @return list<array<string, mixed>>
+     *
+     * @throws RealtimeError `bad_request` or `bad_room`
+     */
+    private function partsOf(array $event): array
     {
         $name = $event['event'] ?? null;
 
@@ -1590,9 +1794,7 @@ final class Realtime
                 throw new RealtimeError('bad_request');
             }
 
-            $this->signed('POST', '/wordplus/realtime/emit', ['everyone' => true, 'event' => $name, 'data' => $data] + $except);
-
-            return [];
+            return [['everyone' => true, 'event' => $name, 'data' => $data] + $except];
         }
 
         $sealing = (!array_key_exists('seal', $event) || false !== $event['seal']) && $this->sealing();
@@ -1637,19 +1839,7 @@ final class Realtime
             $out[] = ['users' => $plainUsers, 'event' => $name, 'data' => $data] + $except;
         }
 
-        $ids = [];
-
-        if (1 === count($out)) {
-            return (array) ($this->signed('POST', '/wordplus/realtime/emit', $out[0])['ids'] ?? []);
-        }
-
-        foreach (array_chunk($out, self::BATCH) as $batch) {
-            foreach ((array) ($this->signed('POST', '/wordplus/realtime/emit/batch', ['events' => $batch])['ids'] ?? []) as $kept) {
-                $ids += (array) $kept;
-            }
-        }
-
-        return $ids;
+        return $out;
     }
 
     /**
@@ -2449,7 +2639,7 @@ final class Realtime
      *
      * @param array<string, mixed> $options
      *
-     * @return array{presence: bool, count: bool, public: bool, seal: bool, history: array{last: int, days: float}|null, emit: list<string>|string, webhook: list<string>|string}
+     * @return array{presence: bool, count: bool, public: bool, seal: bool, history: array{last: int, days: float}|null, emit: list<string>|string, webhook: list<string>|string, occupancy: int|null}
      */
     private static function normalized(array $options): array
     {
@@ -2467,6 +2657,13 @@ final class Realtime
 
         $names = static fn (mixed $list): array|string => '*' === $list ? '*' : (is_array($list) ? array_values(array_map('strval', $list)) : []);
 
+        // room.occupied and room.vacated: null at once, 0 never, n seconds the vacated waits for the room to fill again,
+        // when neither is said (a page that reloads or moves to the app's next page). Anything but false or a number is
+        // at once.
+        $occupancy = $options['occupancy'] ?? null;
+        $occupancy = false === $occupancy ? 0
+            : ((is_int($occupancy) || is_float($occupancy)) && is_finite((float) $occupancy) ? (int) max(0, min(self::MAX_VACATED_WAIT, floor($occupancy))) : null);
+
         return [
             'presence' => !empty($options['presence']),
             'count' => !empty($options['count']) || !empty($options['presence']),
@@ -2475,11 +2672,12 @@ final class Realtime
             'history' => $history,
             'emit' => $names($options['emit'] ?? []),
             'webhook' => $names($options['webhook'] ?? []),
+            'occupancy' => $occupancy,
         ];
     }
 
     /**
-     * A room's options as a token carries them: `p`, `c`, `h`, `e`, `w`, `ro`, only those set.
+     * A room's options as a token carries them: `p`, `c`, `h`, `e`, `w`, `o`, `ro`, only those set.
      *
      * @param array<string, mixed> $options
      *
@@ -2507,6 +2705,10 @@ final class Realtime
 
         if ('*' === $options['webhook'] || [] !== $options['webhook']) {
             $out['w'] = $options['webhook'];
+        }
+
+        if (null !== ($options['occupancy'] ?? null)) {
+            $out['o'] = $options['occupancy'];
         }
 
         if ($readOnly) {

@@ -11,6 +11,8 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
+use WordPlus\Realtime\DeliveryStore;
+use WordPlus\Realtime\FileDeliveries;
 use WordPlus\Realtime\Realtime;
 
 /**
@@ -64,6 +66,9 @@ final class RealtimeServiceProvider extends ServiceProvider
         $this->app->singleton(Realtime::class, function (Application $app) {
             $config = $app['config']['wordplus-realtime'];
             $store = $config['generations'] ?? null;
+            // The deliveries the webhook took, so a copy of one is refused: in the app's default cache store, or the store
+            // the config names, one every server shares where several take the webhook.
+            $deliveries = $config['webhook_deliveries'] ?? null;
 
             $realtime = new Realtime(array_filter([
                 // `app` in a config published since, `site` in one published before.
@@ -84,6 +89,7 @@ final class RealtimeServiceProvider extends ServiceProvider
                 'server' => $config['server'] ?? null,
                 'api' => $config['api'] ?? null,
                 'generations' => null === $store || '' === $store ? null : new CacheGenerations($app['cache']->store((string) $store)),
+                'webhook_deliveries' => self::deliveriesIn($app['cache']->store(null === $deliveries || '' === $deliveries ? null : (string) $deliveries)),
                 'profile' => static fn ($id) => (self::$profile ?? self::defaultProfile(...))($id),
                 'hidden' => static fn ($id) => null !== self::$hidden && (bool) (self::$hidden)($id),
             ], static fn ($value) => null !== $value));
@@ -164,6 +170,17 @@ final class RealtimeServiceProvider extends ServiceProvider
         }
 
         Blade::directive('wordplusRealtime', static fn () => '<?php echo \\'.self::class.'::script(); ?>');
+    }
+
+    /**
+     * The webhook's deliveries in a cache store, or in files of this server where that store keeps nothing: the `null`
+     * store answers every add() false, which would refuse every delivery as a copy.
+     */
+    private static function deliveriesIn(\Illuminate\Contracts\Cache\Repository $cache): DeliveryStore
+    {
+        $kept = $cache instanceof \Illuminate\Cache\Repository ? $cache->getStore() : null;
+
+        return $kept instanceof \Illuminate\Cache\NullStore ? new FileDeliveries() : new CacheDeliveries($cache);
     }
 
     /**

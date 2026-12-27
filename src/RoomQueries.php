@@ -45,19 +45,8 @@ final class RoomQueries
     {
         $query = http_build_query(array_filter($ask, static fn ($v) => null !== $v));
         $answer = $this->realtime->request('GET', '/wordplus/realtime/rooms/'.rawurlencode($this->room).'/history'.('' === $query ? '' : '?'.$query));
-        $events = [];
 
-        foreach (array_filter((array) ($answer['events'] ?? []), 'is_array') as $e) {
-            $event = ['id' => (string) ($e['id'] ?? ''), 'at' => (int) ($e['at'] ?? 0), 'event' => (string) ($e['event'] ?? ''), 'data' => $this->realtime->opened($e['data'] ?? null)];
-
-            if (isset($e['from'])) {
-                $event['from'] = (string) $e['from'];
-            }
-
-            $events[] = $event;
-        }
-
-        return ['events' => $events, 'more' => !empty($answer['more'])];
+        return ['events' => $this->realtime->keptEvents($answer['events'] ?? null), 'more' => !empty($answer['more'])];
     }
 
     /** Erases the room's history: one event by its id, or all of it. How many were erased. */

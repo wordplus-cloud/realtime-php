@@ -9,11 +9,30 @@ final class UserQueries
 {
     private readonly string $path;
 
+    /** The id as the app gave it, a number or a string, as its `profile` and `hidden` are asked with it. */
+    private readonly int|string $given;
+
     public function __construct(
         private readonly Realtime $realtime,
         public readonly string $id,
+        int|string|null $given = null,
     ) {
         $this->path = '/wordplus/realtime/users/'.rawurlencode($id);
+        $this->given = $given ?? $id;
+    }
+
+    /**
+     * Tells the realtime server now what the user's next identity would carry: their entry in the directory (`profile`),
+     * none for a user without one or cut off from the keys, which it forgets, and whether they hide (`hidden`). Their open
+     * pages follow at once, rather than when their identity is renewed, up to 6 hours later. Call it when their name or
+     * picture changes, or when they turn "hide my status" on or off: a user who hides is offline at once everywhere. One
+     * request, sent to no page. Throws `http_404` on a realtime server from before it.
+     *
+     * @throws RealtimeError the server's reason
+     */
+    public function refresh(): void
+    {
+        $this->realtime->request('POST', $this->path.'/profile', $this->realtime->profileState($this->given));
     }
 
     /**

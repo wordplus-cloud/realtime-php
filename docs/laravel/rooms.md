@@ -55,6 +55,7 @@ Broadcast::channel( 'product.{id}', fn () => true, [ 'public' => true, 'count' =
 | `presence` | off | Its members are listed, with their info ([presence](presence.md)). An answer that is an array sets it too |
 | `count` | off | A live count of who is in it, at any size, without a list |
 | `webhook` | none | Which of the page events your app gets too ([sending](sending.md#webhooks)) |
+| `occupancy` | at once | When your app hears `room.occupied` and `room.vacated`: `false` never, or a number of seconds, up to 60, the vacated waits for the room to fill again, neither said for a page that comes back within them, as a reload or the next page of your app does |
 | `public` | off | Anyone may join, signed in or not, without asking the callback |
 | `seal` | on | Its events, its member info and its history are sealed with the room key ([encryption](encryption.md)) |
 
