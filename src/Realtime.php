@@ -25,7 +25,7 @@ namespace WordPlus\Realtime;
  */
 final class Realtime
 {
-    public const VERSION = '1.2.0';
+    public const VERSION = '1.2.1';
 
     /**
      * Held for now: RECORDING_AVAILABLE is false until WordPlus Cloud serves the recordings routes for apps. While it is
@@ -367,7 +367,8 @@ final class Realtime
      * Live streams the app owns, by pattern (`show:{id}`): `$rule( $user, $params, $name )` says who is what in each,
      * `$settings` are the stream's own. The rule answers false, a role (`host`, `guest`, `viewer`) or the role with more:
      * `['role' => …, 'info' => ['name' => …, 'avatar' => https], 'chat' => 'write'|'read', 'mod' => bool, 'src' => [camera,
-     * microphone, screen], 'quality' => '720p'|'1080p']`. `$user` is null for a visitor who isn't signed in, who may only
+     * microphone, screen], 'quality' => '720p'|'1080p'|'1440p']`, `quality` being the largest picture a host may choose,
+     * up to Ultra HD without it. `$user` is null for a visitor who isn't signed in, who may only
      * be a viewer. Settings: `stage`, `reactions`, `people` (`mods` or `all`) and `chat` (`offline` open or closed,
      * `links`, `fresh`), each a value or a callable of the name's parts. A page asks with `calls.stream( name )`.
      *
@@ -1177,7 +1178,7 @@ final class Realtime
      *
      * @param array{role?: 'host'|'guest'|'viewer', info?: array<string, mixed>|null, chat?: 'write'|'read', mod?: bool, src?: list<string>, quality?: string, settings?: array<string, mixed>} $options
      *        `role`, `viewer` by default; `info`, a name and an https picture, your `profile` by default; `chat`; `mod`, moderates the chat;
-     *        `src`, what a host or guest may send; `quality`, a cap on the picture they send; `settings`, the stream's own, the same in every token for it
+     *        `src`, what a host or guest may send; `quality`, the largest picture a host may choose, `720p`, `1080p` or `1440p`, up to Ultra HD without it; `settings`, the stream's own, the same in every token for it
      */
     public function streamToken(int|string|null $user, string $name, array $options = []): string
     {
